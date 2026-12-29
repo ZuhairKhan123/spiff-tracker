@@ -137,16 +137,80 @@ def describe_format(frame: pd.DataFrame, renamed: Dict[str, str]) -> str:
     return "Original export format"
 
 
+def _decode(data: bytes) -> str:
+    """Bytes -> text. Carrier CSVs have shown up as utf-8 and as cp1252."""
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("latin-1", errors="replace")
+
+
+#: words that identify the real header row, so preamble above it can be skipped
+HEADER_MARKERS: Tuple[str, ...] = ("imei", "sku", "sub type", "user name", "date")
+
+
+def find_header_row(lines: List[str], max_scan: int = 40) -> int:
+    """Index of the row that looks like column headers.
+
+    Carrier CSVs sometimes carry a title, a date and an account number above the
+    table. The header is the first line in which several known column names
+    appear, so a one-line title or a five-line block are handled the same way.
+    """
+    best_row, best_hits = 0, 0
+    for i, line in enumerate(lines[:max_scan]):
+        low = line.lower()
+        hits = sum(marker in low for marker in HEADER_MARKERS)
+        if hits > best_hits:
+            best_row, best_hits = i, hits
+        if hits >= 3:
+            return i
+    return best_row if best_hits >= 2 else 0
+
+
+#: delimiters a "csv" from this carrier has actually used
+DELIMITERS: Tuple[str, ...] = (",", "\t", ";", "|")
+
+
+def sniff_delimiter(header_line: str) -> str:
+    """Whichever delimiter the header row uses most - it has ~58 of them.
+
+    More reliable here than csv.Sniffer, which guesses from a sample and has
+    picked the wrong character on these files.
+    """
+    counts = {d: header_line.count(d) for d in DELIMITERS}
+    best = max(counts, key=counts.get)
+    return best if counts[best] else ","
+
+
+#: file signatures, because the extension lies: the carrier's "CSV" download is
+#: sometimes an xlsx workbook that merely ends in .csv.
+ZIP_MAGIC = b"PK\x03\x04"              # .xlsx / .xlsm are ZIP archives
+OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # legacy .xls
+
+
+def looks_like_excel(data: bytes) -> bool:
+    """True when the bytes are a workbook, whatever the file is called."""
+    return data.startswith(ZIP_MAGIC) or data.startswith(OLE2_MAGIC)
+
+
 def read_report(data: bytes, filename: str) -> pd.DataFrame:
-    """Read an uploaded .xls/.xlsx/.xlsm/.csv report into a DataFrame."""
+    """Read an uploaded report into a DataFrame, trusting content over name.
+
+    The format is decided by the file's first bytes, not its extension - the
+    carrier has shipped an xlsx workbook named ".csv", and a genuine CSV named
+    ".xls" is just as possible. A real text file is then parsed with its own
+    delimiter sniffed and any preamble rows above the header skipped.
+    """
     import io
 
-    if filename.lower().endswith(".csv"):
-        # carrier CSVs have shown up as utf-8 and as cp1252
-        for encoding in ("utf-8-sig", "cp1252", "latin-1"):
-            try:
-                return pd.read_csv(io.BytesIO(data), encoding=encoding)
-            except UnicodeDecodeError:
-                continue
-        return pd.read_csv(io.BytesIO(data), encoding="latin-1", errors="replace")
-    return pd.read_excel(io.BytesIO(data))
+    if looks_like_excel(data):
+        return pd.read_excel(io.BytesIO(data))
+
+    text = _decode(data)
+    lines = text.splitlines()
+    start = find_header_row(lines)
+    body = "\n".join(lines[start:])
+    separator = sniff_delimiter(lines[start])
+    return pd.read_csv(io.StringIO(body), sep=separator, engine="python")
